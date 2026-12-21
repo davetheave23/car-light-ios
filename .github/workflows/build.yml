@@ -1,0 +1,33 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile and package unsigned IPA
+        run: |
+          mkdir -p Payload/CarLight.app
+          cp Info.plist Payload/CarLight.app/Info.plist
+          xcrun -sdk iphoneos swiftc \
+            -target arm64-apple-ios15.0 \
+            -o Payload/CarLight.app/CarLight \
+            LEDController.swift \
+            -framework SwiftUI \
+            -framework CoreBluetooth \
+            -framework AVFoundation \
+            -framework Accelerate
+          zip -r CarLight.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarLight-IPA
+          path: CarLight.ipa
