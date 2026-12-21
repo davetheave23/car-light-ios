@@ -14,17 +14,41 @@ jobs:
 
       - name: Compile and package unsigned IPA
         run: |
+          set -euo pipefail
+          rm -rf Payload CarLight.ipa
           mkdir -p Payload/CarLight.app
           cp Info.plist Payload/CarLight.app/Info.plist
+          python3 make_icon.py Payload/CarLight.app
+
+          # Every .swift file must be listed here. The old build listed only LEDController.swift,
+          # so the app had no entry point and exited instantly. -parse-as-library is required
+          # because CarLightApp.swift uses @main.
           xcrun -sdk iphoneos swiftc \
+            -parse-as-library \
+            -swift-version 5 \
+            -O \
             -target arm64-apple-ios15.0 \
             -o Payload/CarLight.app/CarLight \
+            CarLightApp.swift \
+            ContentView.swift \
             LEDController.swift \
             -framework SwiftUI \
             -framework CoreBluetooth \
-            -framework AVFoundation \
-            -framework Accelerate
-          zip -r CarLight.ipa Payload
+            -framework AVFoundation
+
+          zip -qr CarLight.ipa Payload
+
+      - name: Sanity-check the build
+        run: |
+          set -euo pipefail
+          BIN=Payload/CarLight.app/CarLight
+          plutil -lint Payload/CarLight.app/Info.plist
+          lipo -info "$BIN"
+          otool -L "$BIN"
+          # Fail the build if the app has no SwiftUI entry point (the original bug).
+          nm -u "$BIN" > undefined_symbols.txt
+          grep -q SwiftUI undefined_symbols.txt || { echo "ERROR: no SwiftUI symbols, app entry point is missing"; exit 1; }
+          ls -la Payload/CarLight.app
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
