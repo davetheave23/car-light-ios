@@ -21,8 +21,17 @@ struct ContentView: View {
             VStack(spacing: 16) {
                 statusRow
                 connectCard
+                modeCard
                 colorCard
-                musicCard
+                if led.mode == .fade || led.mode == .switchMode {
+                    paletteCard
+                }
+                if led.mode == .music {
+                    musicCard
+                }
+                if led.mode == .fade || led.mode == .switchMode {
+                    speedCard
+                }
                 brightnessCard
             }
             .padding(16)
@@ -32,7 +41,7 @@ struct ContentView: View {
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
     }
 
-    // MARK: - Pieces
+    // MARK: - Cards
 
     private var statusRow: some View {
         HStack(spacing: 10) {
@@ -70,6 +79,24 @@ struct ContentView: View {
         }
     }
 
+    private var modeCard: some View {
+        card("Mode") {
+            Picker("Mode", selection: Binding(
+                get: { led.mode },
+                set: { led.setMode($0) }
+            )) {
+                ForEach(LightMode.allCases) { m in
+                    Text(m.title).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(led.mode.hint)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+        }
+    }
+
     private var colorCard: some View {
         card("Color") {
             ColorPicker("Pick a color", selection: $led.pickerColor, supportsOpacity: false)
@@ -91,47 +118,101 @@ struct ContentView: View {
         }
     }
 
+    private var paletteCard: some View {
+        card("Colors in loop  \(led.palette.count)/8") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(Array(led.palette.enumerated()), id: \.offset) { pair in
+                    Button {
+                        led.removePaletteColor(at: pair.offset)
+                    } label: {
+                        Circle()
+                            .fill(pair.element)
+                            .frame(height: 52)
+                            .overlay(Circle().stroke(Color.white.opacity(0.3), lineWidth: 2))
+                            .overlay(
+                                Text("\u{00D7}")
+                                    .font(.title3.weight(.bold))
+                                    .foregroundColor(.white)
+                                    .shadow(radius: 2)
+                            )
+                    }
+                }
+            }
+
+            Button {
+                led.addPaletteColor()
+            } label: {
+                Text("+ Add current color")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!led.canAddPaletteColor)
+
+            Text(paletteHint)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+        }
+    }
+
     private var musicCard: some View {
         card("Music") {
-            Toggle("Music sync (mic)", isOn: Binding(
-                get: { led.isMusicMode },
-                set: { led.setMusicMode($0) }
-            ))
-            .font(.headline)
-            .frame(minHeight: 44)
-
             if led.isMusicMode {
                 ProgressView(value: Double(led.level))
                     .tint(.green)
+            } else {
+                Button {
+                    led.startMusic()
+                } label: {
+                    Text("Start microphone")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Text("Microphone is off, so the lights hold a steady color. Tap to start or retry.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
             }
 
-            sliderRow("Sensitivity", value: $led.sensitivity, range: 0...100, suffix: "%")
-            sliderRow("Noise gate", value: $led.gateSetting, range: 0...100, suffix: "%")
+            sliderRow("Sensitivity", value: $led.sensitivity, range: 0...100, percentOfOne: false)
+            sliderRow("Noise gate", value: $led.gateSetting, range: 0...100, percentOfOne: false)
+        }
+    }
+
+    private var speedCard: some View {
+        card("Speed") {
+            sliderRow("Speed", value: $led.speed, range: 0...100, percentOfOne: false)
         }
     }
 
     private var brightnessCard: some View {
         card("Brightness") {
-            sliderRow("Brightness", value: $led.brightness, range: 0...1, suffix: nil)
+            sliderRow("Brightness", value: $led.brightness, range: 0...1, percentOfOne: true)
         }
     }
 
     // MARK: - Helpers
 
-    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, suffix: String?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private var paletteHint: String {
+        let n = led.palette.count
+        if led.mode == .switchMode {
+            return n < 2 ? "Add at least 2 colors to switch between." : "Tap a color to remove it."
+        }
+        if n == 0 { return "Empty: the current color will breathe." }
+        if n == 1 { return "One color: it will breathe." }
+        return "Tap a color to remove it."
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, percentOfOne: Bool) -> some View {
+        let shown = percentOfOne ? Int((value.wrappedValue * 100).rounded()) : Int(value.wrappedValue.rounded())
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.subheadline)
                 Spacer()
-                if let suffix = suffix {
-                    Text("\(Int(value.wrappedValue))\(suffix)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundColor(.secondary)
-                } else {
-                    Text("\(Int(value.wrappedValue * 100))%")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundColor(.secondary)
-                }
+                Text("\(shown)%")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundColor(.secondary)
             }
             Slider(value: value, in: range)
         }
