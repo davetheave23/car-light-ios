@@ -4,6 +4,32 @@ import Foundation
 import CoreBluetooth
 import AVFoundation
 
+enum LightMode: String, CaseIterable, Identifiable {
+    case solid, fade, switchMode, music
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .solid: return "Solid"
+        case .fade: return "Fade"
+        case .switchMode: return "Switch"
+        case .music: return "Music"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .solid: return "One static color."
+        case .fade: return "Smooth crossfade through your colors. With one color it breathes."
+        case .switchMode: return "Hard jumps between your colors. No fading."
+        case .music: return "Bass hits snap your color up, and it drops back between beats."
+        }
+    }
+}
+
+private typealias RGBf = (r: Float, g: Float, b: Float)
+
 final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     // MARK: - Constants
@@ -12,6 +38,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
 
     private let sendInterval: TimeInterval = 0.05   // 20 Hz send cap
     private let heartbeat: TimeInterval = 3.0       // resend an unchanged frame this often
+    private let maxPalette = 8
     private let musicFloor: Float = 0.03            // nearly dark between hits, never fully off
     private let decaySeconds: Float = 0.19          // quick drop so the light falls between beats
     private let contrast: Float = 1.5               // applied after normalizing to 0...1
@@ -20,12 +47,17 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
     // MARK: - UI state
     @Published var status = "Starting..."
     @Published var isConnected = false
-    @Published var isMusicMode = false
+    @Published var mode: LightMode = .solid
+    @Published var isMusicMode = false              // true only while the microphone is actually running
     @Published var level: Float = 0
     @Published var seenNames: [String] = []
     @Published var brightness: Double = 1.0
+    @Published var speed: Double = 50               // 0...100, pace of Fade and Switch
     @Published var pickerColor: Color = Color(red: 1.0, green: 0.0, blue: 0.4) {
         didSet { updateRGB() }
+    }
+    @Published var palette: [Color] = [.red, .green, .blue] {
+        didSet { updatePaletteRGB() }
     }
     @Published var sensitivity: Double = 65 {       // 0...100 -> gain 1x...60x
         didSet { syncAudioParams() }
@@ -39,9 +71,13 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
     private var ledPeripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private var wantsConnection = true
-    private var colorRGB: (r: Float, g: Float, b: Float) = (1.0, 0.0, 0.4)
+    private var colorRGB: RGBf = (1.0, 0.0, 0.4)
+    private var paletteRGB: [RGBf] = []
     private var lastFrame: [UInt8] = []
     private var lastSend: Date = .distantPast
+    private var lastTick: Date = Date()
+    private var phase: Double = 0                   // counted in "color steps" for Fade/Switch
+    private var smoothB: Double = 1.0               // eased brightness (not used in live Music)
     private var timer: Timer?
 
     // MARK: - Audio state (audio thread <-> main thread, guarded by `lock`)
@@ -57,6 +93,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
     override init() {
         super.init()
         updateRGB()
+        updatePaletteRGB()
         syncAudioParams()
         centralManager = CBCentralManager(delegate: self, queue: nil)
 
@@ -96,13 +133,32 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
         }
     }
 
-    func setMusicMode(_ on: Bool) {
-        if on {
-            requestMicThen { [weak self] in self?.startMusicSync() }
-        } else {
-            stopMusicSync()
-        }
+    func setMode(_ newMode: LightMode) {
+        guard newMode != mode else { return }
+        if mode == .music { stopMusicSync() }
+        mode = newMode
+        phase = 0
+        lastFrame = []
+        if newMode == .music { startMusic() }
     }
+
+    /// Starts (or retries) the microphone while in Music mode. Safe to call repeatedly.
+    func startMusic() {
+        guard mode == .music, !isMusicMode else { return }
+        requestMicThen { [weak self] in self?.startMusicSync() }
+    }
+
+    func addPaletteColor() {
+        guard palette.count < maxPalette else { return }
+        palette.append(pickerColor)
+    }
+
+    func removePaletteColor(at index: Int) {
+        guard palette.indices.contains(index) else { return }
+        palette.remove(at: index)
+    }
+
+    var canAddPaletteColor: Bool { palette.count < maxPalette }
 
     // MARK: - Bluetooth
     private func startScan() {
@@ -194,12 +250,70 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
         status = isMusicMode ? "Music sync ON" : "Ready"
     }
 
+    // MARK: - Color engine
+    /// Seconds per color step. Exponential, so the slider feels even.
+    private func stepSeconds() -> Double {
+        let slow: Double = (mode == .fade) ? 8.0 : 4.0
+        let fast: Double = (mode == .fade) ? 0.6 : 0.2
+        return slow * pow(fast / slow, min(100, max(0, speed)) / 100.0)
+    }
+
+    private func activePalette() -> [RGBf] {
+        return paletteRGB.isEmpty ? [colorRGB] : paletteRGB
+    }
+
+    private func baseColor() -> RGBf {
+        switch mode {
+        case .solid, .music:
+            return colorRGB
+
+        case .switchMode:
+            let pal = activePalette()
+            return pal[Int(floor(phase)) % pal.count]          // hard jump, never blends
+
+        case .fade:
+            let pal = activePalette()
+            if pal.count == 1 {                                  // breathing: never fully dark
+                let k = 0.5 + 0.5 * cos(phase * Double.pi)
+                let m = Float(0.1 + 0.9 * k)
+                return (pal[0].r * m, pal[0].g * m, pal[0].b * m)
+            }
+            let i = Int(floor(phase)) % pal.count
+            let f = Float(phase - floor(phase))
+            let e = f * f * (3 - 2 * f)                          // smoothstep crossfade, straight RGB blend
+            let a = pal[i]
+            let b = pal[(i + 1) % pal.count]
+            return (a.r + (b.r - a.r) * e,
+                    a.g + (b.g - a.g) * e,
+                    a.b + (b.b - a.b) * e)
+        }
+    }
+
     // MARK: - Sending (main thread, 20 Hz)
     private func tick() {
+        let now = Date()
+        let dt = min(now.timeIntervalSince(lastTick), 0.5)
+        lastTick = now
+
+        if mode == .fade || mode == .switchMode {
+            phase = (phase + dt / stepSeconds()).truncatingRemainder(dividingBy: 1_000_000)
+        } else {
+            phase = 0
+        }
+
+        let live = (mode == .music && isMusicMode)
+        if live {
+            smoothB = brightness                                 // no easing in Music
+        } else {
+            smoothB += (brightness - smoothB) * (1 - exp(-dt / 0.12))
+            if abs(brightness - smoothB) < 0.0005 { smoothB = brightness }
+        }
+
         guard isConnected, let p = ledPeripheral, let c = writeChar else { return }
 
+        let base = baseColor()
         let mul: Float
-        if isMusicMode {
+        if live {
             lock.lock()
             let lvl = max(envRT, peakRT)        // peak since last send, so quick hits aren't missed
             peakRT = 0
@@ -207,18 +321,17 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
             mul = Float(brightness) * (musicFloor + (1 - musicFloor) * lvl)   // linear, no gamma
             if abs(lvl - level) > 0.01 { level = lvl }
         } else {
-            mul = Float(pow(brightness, 1.8))
+            mul = Float(pow(smoothB, 1.8))
         }
 
         let frame: [UInt8] = [
             0x7E, 0x00, 0x05, 0x03,
-            byte(colorRGB.r * 255 * mul),
-            byte(colorRGB.g * 255 * mul),
-            byte(colorRGB.b * 255 * mul),
+            byte(base.r * 255 * mul),
+            byte(base.g * 255 * mul),
+            byte(base.b * 255 * mul),
             0x10, 0xEF
         ]
 
-        let now = Date()
         if frame == lastFrame && now.timeIntervalSince(lastSend) < heartbeat { return }
 
         let canNoResponse = c.properties.contains(.writeWithoutResponse)
@@ -234,14 +347,26 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
         return UInt8(max(0, min(255, v.rounded())))
     }
 
-    private func updateRGB() {
-        let ui = UIColor(pickerColor)
+    private func rgb(of color: Color) -> RGBf {
+        let ui = UIColor(color)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
-            colorRGB = (Float(r), Float(g), Float(b))
-        } else if let comps = ui.cgColor.components, comps.count >= 3 {
-            colorRGB = (Float(comps[0]), Float(comps[1]), Float(comps[2]))
+            return (Float(r), Float(g), Float(b))
         }
+        if let comps = ui.cgColor.components {
+            if comps.count >= 3 { return (Float(comps[0]), Float(comps[1]), Float(comps[2])) }
+            if comps.count == 2 { return (Float(comps[0]), Float(comps[0]), Float(comps[0])) }   // grayscale
+        }
+        return (1, 0, 0)
+    }
+
+    private func updateRGB() {
+        colorRGB = rgb(of: pickerColor)
+    }
+
+    private func updatePaletteRGB() {
+        paletteRGB = palette.map { rgb(of: $0) }
+        phase = 0
     }
 
     private func syncAudioParams() {
@@ -259,7 +384,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
                     granted()
                 } else {
                     self?.isMusicMode = false
-                    self?.status = "Microphone access denied. Enable it in Settings."
+                    self?.status = "Microphone access denied. Showing a steady color. Enable it in Settings."
                 }
             }
         }
@@ -271,6 +396,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
     }
 
     private func startMusicSync() {
+        guard mode == .music else { return }            // user switched away while the permission prompt was open
         let session = AVAudioSession.sharedInstance()
         do {
             // .mixWithOthers keeps other apps playing over Bluetooth A2DP.
@@ -282,7 +408,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
             }
             try session.setActive(true)
         } catch {
-            status = "Audio error: \(error.localizedDescription)"
+            status = "Audio error: \(error.localizedDescription). Showing a steady color."
             isMusicMode = false
             return
         }
@@ -291,7 +417,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
         let format = inputNode.outputFormat(forBus: 0)
         // With no mic permission or no input, the format is empty and installTap would crash the app.
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            status = "No microphone input available"
+            status = "No microphone input available. Showing a steady color."
             isMusicMode = false
             return
         }
@@ -310,7 +436,7 @@ final class LEDController: NSObject, ObservableObject, CBCentralManagerDelegate,
             status = "Music sync ON"
         } catch {
             inputNode.removeTap(onBus: 0)
-            status = "Audio engine failed: \(error.localizedDescription)"
+            status = "Audio engine failed: \(error.localizedDescription). Showing a steady color."
             isMusicMode = false
         }
     }
