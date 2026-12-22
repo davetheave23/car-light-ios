@@ -5,12 +5,23 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
 
       - name: Compile and package unsigned IPA
         run: |
@@ -20,21 +31,25 @@ jobs:
           cp Info.plist Payload/CarLight.app/Info.plist
           python3 make_icon.py Payload/CarLight.app
 
-          # Every .swift file must be listed here. The old build listed only LEDController.swift,
-          # so the app had no entry point and exited instantly. -parse-as-library is required
-          # because CarLightApp.swift uses @main.
+          # Compile EVERY .swift file in the repo root. A glob means a file you forget to list can
+          # never recreate the original bug (only LEDController.swift was compiled, so the app had
+          # no entry point and exited instantly). -parse-as-library is required for @main.
+          echo "Swift sources:"
+          ls -1 *.swift
+          test -f CarLightApp.swift || { echo "ERROR: CarLightApp.swift is missing (it holds @main)"; exit 1; }
+
           xcrun -sdk iphoneos swiftc \
             -parse-as-library \
             -swift-version 5 \
             -O \
             -target arm64-apple-ios15.0 \
             -o Payload/CarLight.app/CarLight \
-            CarLightApp.swift \
-            ContentView.swift \
-            LEDController.swift \
+            *.swift \
             -framework SwiftUI \
+            -framework Combine \
             -framework CoreBluetooth \
-            -framework AVFoundation
+            -framework AVFoundation \
+            -framework CoreAudio
 
           zip -qr CarLight.ipa Payload
 
